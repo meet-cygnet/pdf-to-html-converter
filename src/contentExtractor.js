@@ -61,7 +61,12 @@ function genericColorToCss(args) {
  * operator's args, in the path's own local coordinate space.
  */
 function pathToDeviceBox(pathArgs, ctm) {
-  const [subOps, coords] = pathArgs;
+  // pdfjs has represented constructPath args both as a plain array
+  // `[ops, args, minMax]` and (in some versions/contexts) as an object
+  // `{ ops, args }`. Support both defensively.
+  const subOps = Array.isArray(pathArgs) ? pathArgs[0] : pathArgs.ops;
+  const coords = Array.isArray(pathArgs) ? pathArgs[1] : pathArgs.args;
+  if (!subOps || !coords) return null;
   const points = [];
   let ci = 0;
   let rectOnly = subOps.length > 0;
