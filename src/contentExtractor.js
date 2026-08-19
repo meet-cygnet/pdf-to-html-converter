@@ -1,10 +1,25 @@
 'use strict';
 
-const pdfjsLib = require('pdfjs-dist/legacy/build/pdf.js');
+const { getPdfjsLib } = require('./pdfjsLib');
 const { compose, applyToPoint, isAxisAligned, boundingBoxOfPoints, IDENTITY } = require('./geometry');
 const { resolveImageDataUri } = require('./imageExtractor');
 
-const OPS = pdfjsLib.OPS;
+// `OPS` and the derived op-code sets below are populated lazily on first
+// use, since pdfjs-dist v6+ is ESM-only and must be loaded via a dynamic
+// `import()` (see ensureOps()).
+let OPS;
+let PAINT_FILL_OPS;
+let PAINT_STROKE_OPS;
+let PAINT_OPS;
+
+async function ensureOps() {
+  if (OPS) return;
+  const pdfjsLib = await getPdfjsLib();
+  OPS = pdfjsLib.OPS;
+  PAINT_FILL_OPS = new Set([OPS.fill, OPS.eoFill, OPS.fillStroke, OPS.eoFillStroke, OPS.closeFillStroke, OPS.closeEOFillStroke]);
+  PAINT_STROKE_OPS = new Set([OPS.stroke, OPS.closeStroke, OPS.fillStroke, OPS.eoFillStroke, OPS.closeFillStroke, OPS.closeEOFillStroke]);
+  PAINT_OPS = new Set([...PAINT_FILL_OPS, ...PAINT_STROKE_OPS]);
+}
 
 function clamp255(v) {
   return Math.max(0, Math.min(255, Math.round(v)));
@@ -40,10 +55,6 @@ function genericColorToCss(args) {
   }
   return null;
 }
-
-const PAINT_FILL_OPS = new Set([OPS.fill, OPS.eoFill, OPS.fillStroke, OPS.eoFillStroke, OPS.closeFillStroke, OPS.closeEOFillStroke]);
-const PAINT_STROKE_OPS = new Set([OPS.stroke, OPS.closeStroke, OPS.fillStroke, OPS.eoFillStroke, OPS.closeFillStroke, OPS.closeEOFillStroke]);
-const PAINT_OPS = new Set([...PAINT_FILL_OPS, ...PAINT_STROKE_OPS]);
 
 /**
  * Extracts a bounding box (and axis-alignment flag) for a `constructPath`
@@ -101,6 +112,7 @@ function pathToDeviceBox(pathArgs, ctm) {
  *     faithfully represented in plain HTML/CSS.
  */
 async function extractPageContent(page, viewport) {
+  await ensureOps();
   const opList = await page.getOperatorList();
   const { fnArray, argsArray } = opList;
 

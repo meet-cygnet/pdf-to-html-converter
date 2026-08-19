@@ -1,7 +1,7 @@
 'use strict';
 
 const fs = require('fs');
-const pdfjsLib = require('pdfjs-dist/legacy/build/pdf.js');
+const { getPdfjsLib } = require('./pdfjsLib');
 const {
   InvalidInputError,
   PdfLoadError,
@@ -29,6 +29,8 @@ async function loadPdf(pdfPath) {
   if (data.length < 5 || Buffer.from(data.slice(0, 5)).toString('ascii') !== '%PDF-') {
     throw new InvalidInputError(`Input file does not look like a valid PDF: ${pdfPath}`);
   }
+
+  const pdfjsLib = await getPdfjsLib();
 
   let doc;
   try {
