@@ -57,16 +57,57 @@ function genericColorToCss(args) {
 }
 
 /**
- * Extracts a bounding box (and axis-alignment flag) for a `constructPath`
- * operator's args, in the path's own local coordinate space.
+ * Resolves a `constructPath` operator's args into a device-space bounding
+ * box, the paint action to apply, and whether the box is a faithful
+ * (axis-aligned, non-curved) representation of the underlying path.
+ *
+ * pdfjs-dist has changed this operator's argument shape across major
+ * versions:
+ *   - Older versions: `[subOpsArray, coordsArray, minMax?]`, where the path
+ *     must be walked manually to compute a bounding box.
+ *   - Newer versions (pdfjs-dist v6+): `[paintOp, [pathBuffer], minMax]`,
+ *     where the paint operator (fill/stroke/etc.) is embedded directly in
+ *     the path op itself, and `minMax` is a precomputed local-space
+ *     bounding box `[minX, maxX, minY, maxY]`. We rely on this precomputed
+ *     box rather than re-decoding the path buffer, since we only ever
+ *     render shapes as CSS bounding boxes.
+ *
+ * Both shapes are handled defensively; unrecognized shapes are skipped
+ * (returns null) rather than throwing.
  */
-function pathToDeviceBox(pathArgs, ctm) {
-  // pdfjs has represented constructPath args both as a plain array
-  // `[ops, args, minMax]` and (in some versions/contexts) as an object
-  // `{ ops, args }`. Support both defensively.
-  const subOps = Array.isArray(pathArgs) ? pathArgs[0] : pathArgs.ops;
-  const coords = Array.isArray(pathArgs) ? pathArgs[1] : pathArgs.args;
-  if (!subOps || !coords) return null;
+function resolvePathOp(pathArgs, ctm) {
+  if (!Array.isArray(pathArgs)) return null;
+
+  // New format: [paintOp, [pathBuffer], minMax]
+  if (
+    pathArgs.length >= 3 &&
+    typeof pathArgs[0] === 'number' &&
+    Array.isArray(pathArgs[2]) &&
+    pathArgs[2].length === 4 &&
+    pathArgs[2].every((v) => typeof v === 'number' && Number.isFinite(v))
+  ) {
+    const paintOp = pathArgs[0];
+    const [minX, maxX, minY, maxY] = pathArgs[2];
+    const localPoints = [
+      [minX, minY],
+      [maxX, minY],
+      [maxX, maxY],
+      [minX, maxY],
+    ];
+    const devicePoints = localPoints.map(([x, y]) => applyToPoint(ctm, x, y));
+    const box = boundingBoxOfPoints(devicePoints);
+    const aligned = isAxisAligned(ctm);
+    // We cannot cheaply tell from minMax alone whether the underlying path
+    // was a true rectangle or a curved/complex shape; treat any box as an
+    // approximation unless it is axis-aligned in device space.
+    return { box, aligned, paintOp, approximate: true };
+  }
+
+  // Older format: [subOpsArray, coordsArray, minMax?] or { ops, args }
+  const subOps = Array.isArray(pathArgs[0]) ? pathArgs[0] : pathArgs.ops;
+  const coords = Array.isArray(pathArgs[1]) ? pathArgs[1] : pathArgs.args;
+  if (!Array.isArray(subOps) || !Array.isArray(coords)) return null;
+
   const points = [];
   let ci = 0;
   let rectOnly = subOps.length > 0;
@@ -84,14 +125,13 @@ function pathToDeviceBox(pathArgs, ctm) {
       points.push([x, y]);
     } else if (subOp === OPS.curveTo) {
       ci += 6;
-      rectOnly = false; // curves cannot be represented as a plain CSS box
+      rectOnly = false;
     } else if (subOp === OPS.curveTo2 || subOp === OPS.curveTo3) {
       ci += 4;
       rectOnly = false;
     } else if (subOp === OPS.closePath) {
       // no coordinates
     } else {
-      // Unknown sub-op: bail out safely.
       rectOnly = false;
     }
   }
@@ -101,7 +141,7 @@ function pathToDeviceBox(pathArgs, ctm) {
   const devicePoints = points.map(([x, y]) => applyToPoint(ctm, x, y));
   const aligned = isAxisAligned(ctm) && rectOnly;
   const box = boundingBoxOfPoints(devicePoints);
-  return { box, aligned };
+  return { box, aligned, paintOp: null, approximate: !rectOnly };
 }
 
 /**
@@ -141,6 +181,28 @@ async function extractPageContent(page, viewport) {
   const stack = [];
 
   let pendingPath = null;
+
+  function emitShape(resolved, paintOp) {
+    const { box, aligned, approximate } = resolved;
+    const width = box.maxX - box.minX;
+    const height = box.maxY - box.minY;
+    if (width < 0.5 || height < 0.5) return;
+    if (!aligned) {
+      addLimitation('Rotated vector shapes were approximated or omitted (not representable in plain CSS boxes).');
+      return;
+    }
+    if (approximate) {
+      addLimitation('Curved/complex vector shapes were approximated using their bounding box.');
+    }
+    shapes.push({
+      x: box.minX,
+      y: box.minY,
+      width,
+      height,
+      fill: PAINT_FILL_OPS.has(paintOp) ? fillColor : null,
+      border: PAINT_STROKE_OPS.has(paintOp) ? { color: strokeColor, width: Math.max(1, lineWidth) } : null,
+    });
+  }
 
   for (let i = 0; i < fnArray.length; i++) {
     const fn = fnArray[i];
@@ -223,8 +285,20 @@ async function extractPageContent(page, viewport) {
         break;
 
       case OPS.constructPath: {
-        const combinedCtm = compose(viewport.transform, ctm);
-        pendingPath = pathToDeviceBox(args, combinedCtm);
+        try {
+          const combinedCtm = compose(viewport.transform, ctm);
+          const resolved = resolvePathOp(args, combinedCtm);
+          if (resolved && resolved.paintOp !== null) {
+            // New pdfjs-dist format: the paint action is embedded in the
+            // path op itself, so we can emit the shape right away.
+            emitShape(resolved, resolved.paintOp);
+          } else {
+            // Older format: wait for a subsequent paint op.
+            pendingPath = resolved;
+          }
+        } catch (err) {
+          addLimitation('One or more vector paths could not be processed and were omitted.');
+        }
         break;
       }
 
@@ -283,23 +357,7 @@ async function extractPageContent(page, viewport) {
     // op (e.g. `re W f`), so they must not discard the pending path.
     if (pendingPath) {
       if (PAINT_OPS.has(fn)) {
-        const { box, aligned } = pendingPath;
-        const width = box.maxX - box.minX;
-        const height = box.maxY - box.minY;
-        if (width >= 0.5 && height >= 0.5) {
-          if (aligned) {
-            shapes.push({
-              x: box.minX,
-              y: box.minY,
-              width,
-              height,
-              fill: PAINT_FILL_OPS.has(fn) ? fillColor : null,
-              border: PAINT_STROKE_OPS.has(fn) ? { color: strokeColor, width: Math.max(1, lineWidth) } : null,
-            });
-          } else {
-            addLimitation('Rotated or curved vector shapes were approximated or omitted (not representable in plain CSS boxes).');
-          }
-        }
+        emitShape(pendingPath, fn);
         pendingPath = null;
       } else if (fn === OPS.clip || fn === OPS.eoClip) {
         // keep pendingPath alive, a paint op may still follow
