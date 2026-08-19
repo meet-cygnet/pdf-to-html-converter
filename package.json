@@ -1,0 +1,19 @@
+{
+  "name": "pdf-to-html-converter",
+  "version": "1.0.0",
+  "description": "Converts PDF files into self-contained, visually faithful HTML/CSS (no SVG, no rasterized page images) using pdfjs-dist.",
+  "main": "pdf-to-html.js",
+  "bin": {
+    "pdf-to-html": "./pdf-to-html.js"
+  },
+  "scripts": {
+    "start": "node pdf-to-html.js",
+    "debug": "node scripts/debug-inspect.js"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "commander": "^11.1.0",
+    "pdfjs-dist": "^6.2.108",
+    "pngjs": "^7.0.0"
+  }
+}
